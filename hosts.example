@@ -1,0 +1,8 @@
+# GL.iNet Comet KVMs: name [address|-] [user|-] [password-env-var]
+# Copy this file to `hosts` (next to SKILL.md) and list your own KVMs.
+# The address defaults to the name (DNS), the user to admin, and the variable to the name
+# upper-cased with non-alphanumerics as '_' plus _PWD. Only names need to be listed here.
+#
+# server-kvm                                   # resolves by DNS, admin, $SERVER_KVM_PWD
+# lab-kvm      192.168.1.50                    # fixed address, $LAB_KVM_PWD
+# rack-kvm     rack-kvm.lan   admin   RACK_PWD # explicit user and variable

@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""kvm: drive a GL.iNet Comet (GLKVM, kvmd API) by host name.
+
+Usage: kvm HOST COMMAND [ARGS...]     (kvm hosts | kvm help)
+
+HOST is a name such as server-kvm or lab-kvm-2. The address is the name itself (DNS), or the
+second column of the hosts file (~/.claude/skills/glinet-comet/hosts, or $GLINET_COMET_HOSTS).
+The password comes only from the environment: the name upper-cased, every non-alphanumeric
+character turned into '_', plus '_PWD' (server-kvm -> $SERVER_KVM_PWD, lab-kvm-2 ->
+$LAB_KVM_2_PWD), or the variable the hosts file names. It is never printed.
+"""
+
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+HOSTS_FILE = os.environ.get("GLINET_COMET_HOSTS", os.path.join(HERE, "hosts"))
+CACHE_DIR = os.environ.get("GLINET_COMET_CACHE",
+                           os.path.join(os.path.expanduser("~/.cache"), "glinet-comet"))
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+HELP = """commands (HOST first):
+  info                          model, firmware, HDMI signal, HID, ATX, MSD summary (JSON)
+  status                        one-line summary
+  snapshot [FILE]               save a JPEG of the screen (default ./HOST-snapshot.jpg); exit 3 on no signal
+  wait-signal [SECONDS]         wait until the HDMI input has a signal (default 120)
+  key KEY [KEY...]              press and release each key in turn (kvmd names: KeyA, Enter, F12, Escape,
+                                ArrowDown, Delete, MetaLeft, ...)
+  combo KEY,KEY[,...]           press keys together (e.g. ControlLeft,AltLeft,Delete)
+  hold KEY [SECONDS]            hold a key down (e.g. F12 / Delete during POST), default 3 s
+  type TEXT                     type text through the KVM's keyboard (keymap $GLINET_COMET_KEYMAP or en-us)
+  move X Y                      absolute pointer move in screen pixels (needs a signal) or, with --raw,
+                                kvmd units -32768..32767
+  click [left|right|middle] [X Y]  click, optionally after moving
+  wheel DY [DX]                 scroll
+  atx                           ATX state
+  power on|off|off_hard|reset_hard   ATX power action (needs the ATX cable)
+  button power|power_long|reset      ATX button press
+  msd                           virtual media state and images
+  msd-insert IMAGE [cdrom|flash]     select IMAGE (already on the KVM) and connect it
+  msd-eject                     disconnect the virtual media
+  msd-upload FILE [NAME]        upload FILE to the KVM's storage
+  msd-remove NAME               delete an image from the KVM's storage
+  wol [MAC]                     list WOL devices, or wake MAC
+  raw METHOD PATH [k=v ...]     any API call (e.g. raw GET /api/hid)
+  logout                        drop the cached token"""
+
+
+def die(msg, code=1):
+    print(f"kvm: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def host_entry(name):
+    addr, user, var = name, "admin", re.sub(r"[^A-Za-z0-9]", "_", name).upper() + "_PWD"
+    if os.path.exists(HOSTS_FILE):
+        with open(HOSTS_FILE) as f:
+            for line in f:
+                parts = line.split("#", 1)[0].split()
+                if parts and parts[0] == name:
+                    if len(parts) > 1 and parts[1] != "-":
+                        addr = parts[1]
+                    if len(parts) > 2 and parts[2] != "-":
+                        user = parts[2]
+                    if len(parts) > 3:
+                        var = parts[3]
+    return addr, user, var
+
+
+class Kvm:
+    def __init__(self, name):
+        self.name = name
+        self.addr, self.user, self.var = host_entry(name)
+        self.base = self.addr if "://" in self.addr else f"https://{self.addr}"
+        self.token_path = os.path.join(CACHE_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", name) + ".token")
+        self.token = None
+
+    def _req(self, method, path, params=None, body=None, ctype=None, auth=True, timeout=30):
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, data=body, method=method)
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        if auth:
+            req.add_header("Token", self.token)
+        try:
+            with urllib.request.urlopen(req, context=CTX, timeout=timeout) as r:
+                return r.status, r.headers.get("Content-Type", ""), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Content-Type", ""), e.read()
+        except (urllib.error.URLError, socket.timeout, OSError) as e:
+            die(f"{self.name} ({self.addr}): {getattr(e, 'reason', e)}")
+
+    def login(self):
+        pwd = os.environ.get(self.var)
+        if not pwd:
+            die(f"{self.name}: ${self.var} is not set")
+        body = urllib.parse.urlencode({"user": self.user, "passwd": pwd}).encode()
+        st, _, data = self._req("POST", "/api/auth/login", body=body,
+                                ctype="application/x-www-form-urlencoded", auth=False)
+        try:
+            j = json.loads(data)
+        except ValueError:
+            j = {}
+        if st != 200 or not j.get("ok"):
+            die(f"{self.name}: login failed ({st} {j.get('result', {}).get('error', '')})")
+        self.token = j["result"]["token"]
+        try:
+            os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+            fd = os.open(self.token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(self.token)
+        except OSError:
+            pass
+
+    def ensure(self):
+        if self.token:
+            return
+        try:
+            with open(self.token_path) as f:
+                self.token = f.read().strip()
+        except OSError:
+            self.token = None
+        if self.token:
+            st, _, _ = self._req("GET", "/api/auth/check")
+            if st == 200:
+                return
+        self.login()
+
+    def call(self, method, path, params=None, body=None, ctype=None, raw=False, timeout=30):
+        self.ensure()
+        st, ct, data = self._req(method, path, params, body, ctype, timeout=timeout)
+        if st in (401, 403):
+            self.login()
+            st, ct, data = self._req(method, path, params, body, ctype, timeout=timeout)
+        if raw:
+            return st, ct, data
+        try:
+            j = json.loads(data)
+        except ValueError:
+            die(f"{method} {path}: HTTP {st}: {data[:200]!r}")
+        if not j.get("ok"):
+            r = j.get("result", {})
+            die(f"{method} {path}: {r.get('error', st)} {r.get('error_msg', '')}".strip(), 2)
+        return j.get("result")
+
+    def get(self, path, **params):
+        return self.call("GET", path, params or None)
+
+    def post(self, path, **params):
+        return self.call("POST", path, params or None)
+
+    def resolution(self):
+        s = self.get("/api/streamer").get("streamer") or {}
+        src = s.get("source") or {}
+        if not (s.get("hdmi") or {}).get("signal") or src.get("real_resolution") == "no_signal":
+            return None
+        res = src.get("resolution") or {}
+        return res.get("width"), res.get("height")
+
+
+def pix_to_abs(v, size):
+    return max(-32768, min(32767, round(v * 65535 / max(size - 1, 1) - 32768)))
+
+
+def summary(k):
+    info = k.get("/api/info")
+    s = (k.get("/api/streamer").get("streamer") or {})
+    hid, atx, msd = k.get("/api/hid"), k.get("/api/atx"), k.get("/api/msd")
+    src = s.get("source") or {}
+    drive = msd.get("drive") or {}
+    return {
+        "host": k.name,
+        "address": k.addr,
+        "system": (info.get("system") or {}).get("kvmd") or info.get("system"),
+        "hdmi_signal": (s.get("hdmi") or {}).get("signal"),
+        "resolution": src.get("real_resolution") if src.get("real_resolution") == "no_signal"
+        else src.get("resolution"),
+        "hid": {"online": hid.get("online"),
+                "keyboard_online": (hid.get("keyboard") or {}).get("online"),
+                "mouse_online": (hid.get("mouse") or {}).get("online"),
+                "mouse": ((hid.get("mouse") or {}).get("outputs") or {}).get("active")},
+        "atx": {"power": atx.get("power"), "leds": atx.get("leds")},
+        "msd": {"connected": drive.get("connected"),
+                "image": (drive.get("image") or {}).get("name"), "cdrom": drive.get("cdrom")},
+    }
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip() + "\n\n" + HELP)
+        return 0
+    if argv[1] == "hosts":
+        if os.path.exists(HOSTS_FILE):
+            print(open(HOSTS_FILE).read().rstrip())
+        print("# env:", " ".join(sorted(v for v in os.environ if v.endswith("_KVM_PWD"))) or "-")
+        return 0
+    if len(argv) < 3:
+        die("usage: kvm HOST COMMAND [ARGS...]  (kvm help)")
+    k, cmd, a = Kvm(argv[1]), argv[2], argv[3:]
+
+    if cmd == "info":
+        print(json.dumps(summary(k), indent=1))
+    elif cmd == "status":
+        s = summary(k)
+        print(f"{s['host']}: signal={s['hdmi_signal']} res={s['resolution']} "
+              f"kbd={s['hid']['keyboard_online']} mouse={s['hid']['mouse_online']} "
+              f"atx={s['atx']['power']} msd={s['msd']['image'] if s['msd']['connected'] else '-'}")
+    elif cmd == "snapshot":
+        out = a[0] if a else f"{k.name}-snapshot.jpg"
+        st, ct, data = k.call("GET", "/api/streamer/snapshot", raw=True, timeout=30)
+        if st != 200 or not ct.startswith("image/"):
+            die(f"snapshot: HTTP {st} (no HDMI signal?) {data[:120]!r}", 3)
+        with open(out, "wb") as f:
+            f.write(data)
+        print(os.path.abspath(out))
+    elif cmd == "wait-signal":
+        limit = float(a[0]) if a else 120.0
+        end = time.monotonic() + limit
+        while True:
+            r = k.resolution()
+            if r:
+                print(f"signal {r[0]}x{r[1]}")
+                break
+            if time.monotonic() > end:
+                die("no signal", 3)
+            time.sleep(2)
+    elif cmd == "key":
+        if not a:
+            die("key KEY [KEY...]")
+        for key in a:
+            k.post("/api/hid/events/send_key", key=key)
+            time.sleep(0.05)
+    elif cmd == "combo":
+        if not a:
+            die("combo KEY,KEY")
+        k.post("/api/hid/events/send_shortcut", keys=",".join(a))
+    elif cmd == "hold":
+        if not a:
+            die("hold KEY [SECONDS]")
+        k.post("/api/hid/events/send_key", key=a[0], state="true")
+        try:
+            time.sleep(float(a[1]) if len(a) > 1 else 3.0)
+        finally:
+            k.post("/api/hid/events/send_key", key=a[0], state="false")
+    elif cmd == "type":
+        text = " ".join(a) if a else sys.stdin.read()
+        k.call("POST", "/api/hid/print",
+               {"limit": 0, "keymap": os.environ.get("GLINET_COMET_KEYMAP", "en-us")},
+               body=text.encode(), ctype="text/plain", timeout=300)
+    elif cmd in ("move", "click"):
+        rawmode = "--raw" in a
+        a = [x for x in a if x != "--raw"]
+        button = "left"
+        if cmd == "click" and a and not a[0].lstrip("-").isdigit():
+            button, a = a[0], a[1:]
+        if a:
+            if len(a) < 2:
+                die(f"{cmd}: X Y")
+            x, y = int(a[0]), int(a[1])
+            if not rawmode:
+                r = k.resolution()
+                if not r:
+                    die("move: no signal, so pixels are unknown (use --raw)", 3)
+                x, y = pix_to_abs(x, r[0]), pix_to_abs(y, r[1])
+            k.post("/api/hid/events/send_mouse_move", to_x=x, to_y=y)
+        elif cmd == "move":
+            die("move X Y")
+        if cmd == "click":
+            k.post("/api/hid/events/send_mouse_button", button=button, state="true")
+            time.sleep(0.05)
+            k.post("/api/hid/events/send_mouse_button", button=button, state="false")
+    elif cmd == "wheel":
+        if not a:
+            die("wheel DY [DX]")
+        k.post("/api/hid/events/send_mouse_wheel", delta_x=a[1] if len(a) > 1 else 0, delta_y=a[0])
+    elif cmd == "atx":
+        print(json.dumps(k.get("/api/atx"), indent=1))
+    elif cmd == "power":
+        if not a:
+            die("power on|off|off_hard|reset_hard")
+        k.post("/api/atx/power", action=a[0])
+    elif cmd == "button":
+        if not a:
+            die("button power|power_long|reset")
+        k.post("/api/atx/click", button=a[0])
+    elif cmd == "msd":
+        print(json.dumps(k.get("/api/msd"), indent=1))
+    elif cmd == "msd-insert":
+        if not a:
+            die("msd-insert IMAGE [cdrom|flash]")
+        cd = "1" if (a[1] if len(a) > 1 else "cdrom") == "cdrom" else "0"
+        if (k.get("/api/msd").get("drive") or {}).get("connected"):
+            k.post("/api/msd/set_connected", connected="0")
+        k.post("/api/msd/set_params", image=a[0], cdrom=cd)
+        k.post("/api/msd/set_connected", connected="1")
+    elif cmd == "msd-eject":
+        k.post("/api/msd/set_connected", connected="0")
+    elif cmd == "msd-upload":
+        if not a:
+            die("msd-upload FILE [NAME]")
+        name = a[1] if len(a) > 1 else os.path.basename(a[0])
+        with open(a[0], "rb") as f:
+            k.call("POST", "/api/msd/write", {"image": name}, body=f,
+                   ctype="application/octet-stream", timeout=3600)
+        print(name)
+    elif cmd == "msd-remove":
+        if not a:
+            die("msd-remove NAME")
+        k.post("/api/msd/remove", image=a[0])
+    elif cmd == "wol":
+        if a:
+            k.post("/api/wol/wake", mac=a[0])
+        else:
+            print(json.dumps(k.get("/api/wol/list"), indent=1))
+    elif cmd == "raw":
+        if len(a) < 2:
+            die("raw METHOD PATH [k=v ...]")
+        params = dict(x.split("=", 1) for x in a[2:])
+        st, ct, data = k.call(a[0].upper(), a[1], params or None, raw=True)
+        sys.stdout.write(data.decode(errors="replace") if not ct.startswith("image/") else
+                         f"<{len(data)} bytes {ct}>\n")
+        return 0 if st < 400 else 2
+    elif cmd == "logout":
+        try:
+            os.unlink(k.token_path)
+        except OSError:
+            pass
+    else:
+        die(f"unknown command {cmd!r} (kvm help)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
